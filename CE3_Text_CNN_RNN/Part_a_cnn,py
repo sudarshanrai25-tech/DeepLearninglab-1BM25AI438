@@ -1,1 +1,302 @@
+"""
+LAB PROGRAM - PART A:
+Multi-Kernel 1D CNN for AG News Classification
+- Baseline: Mean-Pooled Embedding Classifier
+- Core Model: Multi-Kernel 1D CNN (k = 2, 3, 4)
+- Extension: Character-Word Feature Fusion
+- Evaluation: Controlled Ablation Study (Clean & Typos)
+"""
 
+import re
+from collections import Counter
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from datasets import load_dataset
+from torch.utils.data import DataLoader, Dataset
+
+# Determinism
+torch.manual_seed(42)
+np.random.seed(42)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"[Part A] Running on device: {device}")
+
+
+# =====================================================================
+# 1. DATA LOADING & DUAL (WORD + CHARACTER) TOKENIZATION
+# =====================================================================
+print("\n--- [1/5] Loading AG News Dataset ---")
+dataset = load_dataset("fancyzhx/ag_news")
+class_names = ["World", "Sports", "Business", "Sci/Tech"]
+
+# Subsets for fast, reproducible lab execution (12k train / 2k val / 2k test)
+train_raw = dataset["train"].shuffle(seed=42).select(range(12000))
+val_raw = dataset["train"].shuffle(seed=42).select(range(12000, 14000))
+test_raw = dataset["test"].shuffle(seed=42).select(range(2000))
+
+
+def tokenize_words(text):
+    return re.findall(r"[a-z0-9']+", text.lower())
+
+
+# Build Word Vocabulary
+MAX_VOCAB = 15000
+word_counts = Counter()
+for text in train_raw["text"]:
+    word_counts.update(tokenize_words(text))
+
+word2idx = {"<PAD>": 0, "<UNK>": 1}
+for word, _ in word_counts.most_common(MAX_VOCAB - 2):
+    word2idx[word] = len(word2idx)
+
+# Build Character Vocabulary (Printable ASCII lowercase + digits + punctuation)
+CHARS = "abcdefghijklmnopqrstuvwxyz0123456789 .,!?;:'\"-()$"
+char2idx = {"<PAD>": 0, "<UNK>": 1}
+for ch in CHARS:
+    char2idx[ch] = len(char2idx)
+
+MAX_WORD_LEN = 60
+MAX_CHAR_LEN = 250
+
+
+def inject_typos(text, prob=0.15):
+    """Simulates realistic spelling noise (character swaps/drops) for robustness testing."""
+    rng = np.random.default_rng(42)
+    words = text.split()
+    noisy_words = []
+    for w in words:
+        if len(w) > 3 and rng.random() < prob:
+            idx = rng.integers(1, len(w) - 1)
+            w_list = list(w)
+            w_list[idx], w_list[idx + 1] = w_list[idx + 1], w_list[idx]
+            w = "".join(w_list)
+        noisy_words.append(w)
+    return " ".join(noisy_words)
+
+
+class AGNewsDualDataset(Dataset):
+    def __init__(self, hf_split, add_noise=False):
+        self.texts = [
+            inject_typos(t) if add_noise else t for t in hf_split["text"]
+        ]
+        self.labels = hf_split["label"]
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, idx):
+        text = self.texts[idx]
+
+        # Word IDs
+        tokens = tokenize_words(text)[:MAX_WORD_LEN]
+        w_ids = [word2idx.get(t, 1) for t in tokens]
+        w_ids += [0] * (MAX_WORD_LEN - len(w_ids))
+
+        # Character IDs
+        chars = list(text.lower())[:MAX_CHAR_LEN]
+        c_ids = [char2idx.get(c, 1) for c in chars]
+        c_ids += [0] * (MAX_CHAR_LEN - len(c_ids))
+
+        return (
+            torch.tensor(w_ids, dtype=torch.long),
+            torch.tensor(c_ids, dtype=torch.long),
+            torch.tensor(self.labels[idx], dtype=torch.long),
+        )
+
+
+BATCH_SIZE = 64
+train_loader = DataLoader(AGNewsDualDataset(train_raw), batch_size=BATCH_SIZE, shuffle=True)
+val_loader = DataLoader(AGNewsDualDataset(val_raw), batch_size=BATCH_SIZE)
+test_loader = DataLoader(AGNewsDualDataset(test_raw), batch_size=BATCH_SIZE)
+noisy_test_loader = DataLoader(AGNewsDualDataset(test_raw, add_noise=True), batch_size=BATCH_SIZE)
+
+
+# =====================================================================
+# 2. MODEL ARCHITECTURES (BASELINE, WORD-CNN, CHAR-CNN, FUSION-CNN)
+# =====================================================================
+class MeanPoolBaseline(nn.Module):
+    """Baseline: Averaged word embeddings ignoring sequential n-gram order."""
+    def __init__(self, vocab_size, embed_dim=128, num_classes=4):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
+        self.classifier = nn.Sequential(
+            nn.Dropout(0.3),
+            nn.Linear(embed_dim, 64),
+            nn.ReLU(),
+            nn.Linear(64, num_classes),
+        )
+
+    def forward(self, word_ids, char_ids=None):
+        mask = (word_ids != 0).unsqueeze(-1).float()  # (B, L, 1)
+        embeds = self.embedding(word_ids) * mask
+        pooled = embeds.sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
+        return self.classifier(pooled)
+
+
+class MultiKernelFusionCNN(nn.Module):
+    """
+    Multi-Kernel 1D CNN with configurable ablation modes:
+      - mode='word_only': Multi-kernel 1D CNN over word embeddings
+      - mode='char_only': Multi-kernel 1D CNN over character embeddings
+      - mode='fusion':    Concatenated Word + Character multi-kernel features
+    """
+    def __init__(
+        self,
+        word_vocab_size,
+        char_vocab_size,
+        mode="fusion",
+        word_dim=128,
+        char_dim=32,
+        num_filters=64,
+        kernel_sizes=(2, 3, 4),
+        num_classes=4,
+    ):
+        super().__init__()
+        self.mode = mode
+        self.use_word = mode in ("word_only", "fusion")
+        self.use_char = mode in ("char_only", "fusion")
+
+        total_features = 0
+
+        if self.use_word:
+            self.word_emb = nn.Embedding(word_vocab_size, word_dim, padding_idx=0)
+            self.word_convs = nn.ModuleList([
+                nn.Conv1d(word_dim, num_filters, kernel_size=k)
+                for k in kernel_sizes
+            ])
+            total_features += num_filters * len(kernel_sizes)
+
+        if self.use_char:
+            self.char_emb = nn.Embedding(char_vocab_size, char_dim, padding_idx=0)
+            self.char_convs = nn.ModuleList([
+                nn.Conv1d(char_dim, num_filters // 2, kernel_size=k + 2)
+                for k in kernel_sizes
+            ])
+            total_features += (num_filters // 2) * len(kernel_sizes)
+
+        self.dropout = nn.Dropout(0.4)
+        self.fc = nn.Linear(total_features, num_classes)
+
+    def _encode_branch(self, ids, emb_layer, conv_layers):
+        # (B, L) -> (B, L, D) -> (B, D, L)
+        x = emb_layer(ids).transpose(1, 2)
+        pooled_outputs = []
+        for conv in conv_layers:
+            h = F.relu(conv(x))
+            h_pool = F.max_pool1d(h, kernel_size=h.size(2)).squeeze(2)
+            pooled_outputs.append(h_pool)
+        return torch.cat(pooled_outputs, dim=1)
+
+    def forward(self, word_ids, char_ids):
+        feats = []
+        if self.use_word:
+            feats.append(self._encode_branch(word_ids, self.word_emb, self.word_convs))
+        if self.use_char:
+            feats.append(self._encode_branch(char_ids, self.char_emb, self.char_convs))
+
+        combined = torch.cat(feats, dim=1)
+        return self.fc(self.dropout(combined))
+
+
+# =====================================================================
+# 3. TRAINING & EVALUATION ENGINE
+# =====================================================================
+def train_and_evaluate(model, name, epochs=6, lr=1e-3):
+    model = model.to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    criterion = nn.CrossEntropyLoss()
+
+    val_accs = []
+    for epoch in range(1, epochs + 1):
+        model.train()
+        for w_ids, c_ids, lbls in train_loader:
+            w_ids, c_ids, lbls = w_ids.to(device), c_ids.to(device), lbls.to(device)
+            optimizer.zero_grad()
+            loss = criterion(model(w_ids, c_ids), lbls)
+            loss.backward()
+            optimizer.step()
+
+        # Validation
+        val_acc = evaluate(model, val_loader)
+        val_accs.append(val_acc)
+        print(f"[{name}] Epoch {epoch}/{epochs} | Val Acc: {val_acc:.2%}")
+
+    clean_test = evaluate(model, test_loader)
+    noisy_test = evaluate(model, noisy_test_loader)
+    return val_accs, clean_test, noisy_test
+
+
+def evaluate(model, loader):
+    model.eval()
+    correct, total = 0, 0
+    with torch.inference_mode():
+        for w_ids, c_ids, lbls in loader:
+            w_ids, c_ids, lbls = w_ids.to(device), c_ids.to(device), lbls.to(device)
+            preds = model(w_ids, c_ids).argmax(dim=1)
+            correct += (preds == lbls).sum().item()
+            total += lbls.size(0)
+    return correct / total
+
+
+# =====================================================================
+# 4. RUN BASELINE & ABLATION STUDY
+# =====================================================================
+experiments = {
+    "1. Mean-Pool Baseline": MeanPoolBaseline(len(word2idx)),
+    "2. Ablation: Word-Only 1D CNN": MultiKernelFusionCNN(len(word2idx), len(char2idx), mode="word_only"),
+    "3. Ablation: Char-Only 1D CNN": MultiKernelFusionCNN(len(word2idx), len(char2idx), mode="char_only"),
+    "4. Extension: Char-Word Fusion CNN": MultiKernelFusionCNN(len(word2idx), len(char2idx), mode="fusion"),
+}
+
+results = {}
+for exp_name, net in experiments.items():
+    print(f"\n--- Running {exp_name} ---")
+    val_curve, clean_acc, noisy_acc = train_and_evaluate(net, exp_name, epochs=6)
+    results[exp_name] = {
+        "val_curve": val_curve,
+        "clean_acc": clean_acc,
+        "noisy_acc": noisy_acc,
+    }
+
+
+# =====================================================================
+# 5. ABLATION SUMMARY TABLE & VISUALIZATION
+# =====================================================================
+print("\n" + "=" * 72)
+print(f"{'Model / Ablation Variant':<38} | {'Clean Test':<12} | {'Typo Test':<12}")
+print("-" * 72)
+for name, res in results.items():
+    print(f"{name:<38} | {res['clean_acc']:>10.2%} | {res['noisy_acc']:>10.2%}")
+print("=" * 72)
+
+# Plot Validation Curves & Clean vs. Typo Robustness Bar Chart
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4.5))
+
+for name, res in results.items():
+    ax1.plot(range(1, 7), res["val_curve"], marker="o", label=name)
+ax1.set_title("Validation Accuracy Across Epochs")
+ax1.set_xlabel("Epoch")
+ax1.set_ylabel("Accuracy")
+ax1.legend(fontsize=8)
+ax1.grid(True, alpha=0.3)
+
+names_short = ["Mean-Pool", "Word-CNN", "Char-CNN", "Char+Word\nFusion"]
+clean_scores = [results[k]["clean_acc"] for k in experiments]
+noisy_scores = [results[k]["noisy_acc"] for k in experiments]
+
+x = np.arange(len(names_short))
+width = 0.35
+ax2.bar(x - width / 2, clean_scores, width, label="Clean Test Set", color="#2b5c8f")
+ax2.bar(x + width / 2, noisy_scores, width, label="Typo-Perturbed Test Set", color="#d95f02")
+ax2.set_xticks(x)
+ax2.set_xticklabels(names_short)
+ax2.set_ylim(0.5, 1.0)
+ax2.set_ylabel("Test Accuracy")
+ax2.set_title("Ablation Study: Clean vs. Spelling Noise Robustness")
+ax2.legend()
+ax2.grid(True, axis="y", alpha=0.3)
+
+plt.tight_layout()
+plt.show()
